@@ -631,7 +631,7 @@ async function authStart(request, env) {
   auth.searchParams.set("scope", SIWC_SCOPES);
   auth.searchParams.set("resource", SIWC_RESOURCE);
   auth.searchParams.set("nonce", nonce);
-  auth.searchParams.set("agent_name_hint", "Webiome");
+  if (requestedClientId === SIWC_DYNAMIC_CLIENT_ID) auth.searchParams.set("agent_name_hint", "Webiome");
   auth.searchParams.set("ext_agent_host_id", hostId);
   auth.searchParams.set("code_challenge", await codeChallenge(verifier));
   auth.searchParams.set("code_challenge_method", "S256");
@@ -659,7 +659,13 @@ async function authComplete(request, env) {
     return jsonResponse({ ok: false, error: "Invalid callback URL" }, { status: 400 });
   }
   const result = await completeOAuth(url, env);
-  if (result.error) return jsonResponse({ ok: false, error: result.error }, { status: 400 });
+  if (result.error) return jsonResponse({
+    ok: false,
+    error: result.error,
+    errorCode: result.errorCode || "",
+    clientId: result.clientId || "",
+    retry: result.retry === true,
+  }, { status: 400 });
   return jsonResponse({ ok: true, token: result.token, clientId: result.clientId || "", email: result.email || "", name: result.name || "", models: result.models || [] });
 }
 
@@ -680,9 +686,19 @@ async function completeOAuth(url, env) {
   }
   if (state.kind !== "oauth_state" || !state.verifier || !state.nonce || state.redirectUri !== LOCAL_OAUTH_CALLBACK)
     return { error: "Invalid OAuth state payload" };
+  const requestedClientId = validClientId(state.clientId);
+  const callbackClientId = validClientId(url.searchParams.get("client_id"));
+  let issuedClientId = requestedClientId;
+  if (requestedClientId === SIWC_DYNAMIC_CLIENT_ID) {
+    issuedClientId = callbackClientId;
+    if (!issuedClientId || issuedClientId === SIWC_DYNAMIC_CLIENT_ID)
+      return { error: "OpenAI did not return an issued client_id" };
+  } else if (!requestedClientId) {
+    return { error: "Invalid OAuth client state" };
+  } else if (callbackClientId && callbackClientId !== requestedClientId) {
+    return { error: "OpenAI returned a different client_id than the one requested" };
+  }
   try {
-    const issuedClientId = validClientId(url.searchParams.get("client_id")) || validClientId(state.clientId);
-    if (!issuedClientId || issuedClientId === SIWC_DYNAMIC_CLIENT_ID) return { error: "OpenAI did not return an issued client_id" };
     const tokenResponse = await fetch(SIWC_TOKEN_ENDPOINT, {
       method: "POST",
       headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" },
@@ -696,7 +712,18 @@ async function completeOAuth(url, env) {
       }),
     });
     const tokenData = await tokenResponse.json().catch(() => ({}));
-    if (!tokenResponse.ok) throw new Error(JSON.stringify(tokenData).slice(0, 500));
+    if (!tokenResponse.ok) {
+      const errorCode = typeof tokenData.error === "string" ? tokenData.error : "token_exchange_failed";
+      const detail = typeof tokenData.error_description === "string"
+        ? tokenData.error_description
+        : JSON.stringify(tokenData).slice(0, 500);
+      return {
+        error: `Token exchange failed: ${detail}`,
+        errorCode,
+        clientId: issuedClientId,
+        retry: errorCode === "invalid_grant",
+      };
+    }
     if (!tokenData.access_token) throw new Error("OAuth token response did not include access_token");
     if (!hasScope(tokenData.scope, "chatgpt.tokens.use.direct"))
       throw new Error("ChatGPT plan usage was not granted for this sign-in");

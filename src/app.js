@@ -1149,16 +1149,19 @@ class WebiomeApp {
       this.newSession();
       return;
     }
+    const clientId = localStorage.getItem("webiome.siwcClientId") || "";
+    window.open(this.authStartUrl(clientId), "_blank", "noopener,noreferrer");
+    this.ui.setStatus("paste 127.0.0.1 callback URL");
+  }
+
+  authStartUrl(clientId = "") {
     const base = this.config.endpoint.replace(/\/api\/stream$/, "");
-    const returnTo = `${location.origin}${location.pathname}${location.search}`;
     const params = new URLSearchParams({
-      return_to: returnTo,
+      return_to: `${location.origin}${location.pathname}${location.search}`,
       host_id: this.hostId(),
     });
-    const clientId = localStorage.getItem("webiome.siwcClientId") || "";
     if (clientId) params.set("client_id", clientId);
-    window.open(`${base}/api/auth/start?${params}`, "_blank", "noopener,noreferrer");
-    this.ui.setStatus("paste 127.0.0.1 callback URL");
+    return `${base}/api/auth/start?${params}`;
   }
 
   hostId() {
@@ -1181,9 +1184,14 @@ class WebiomeApp {
         body: JSON.stringify({ url: callback }),
       });
       const data = await response.json();
+      if (data.clientId) localStorage.setItem("webiome.siwcClientId", data.clientId);
+      if (data.retry && data.clientId) {
+        window.open(this.authStartUrl(data.clientId), "_blank", "noopener,noreferrer");
+        this.ui.setStatus("authorization restarted; paste the new 127.0.0.1 callback URL");
+        return true;
+      }
       if (!response.ok || !data.ok || !data.token) throw new Error(data.error || "Sign-in failed");
       this.setAuthToken(data.token);
-      if (data.clientId) localStorage.setItem("webiome.siwcClientId", data.clientId);
       await this.refreshAuth();
       this.newSession();
       this.ui.setStatus("ready");
